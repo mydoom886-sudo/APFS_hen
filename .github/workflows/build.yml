@@ -11,32 +11,135 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build APFS_HEN
+      - name: Setup Go (for create-fself)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Setup .NET 8 (for PkgTool.Core)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build create-fself from source
         run: |
-          docker run --rm --user root -w /workspace -v "$(pwd)":/workspace \
-            openorbisofficial/toolchain:latest \
-            bash -c '
-              set -e
-              export OO_PS4_TOOLCHAIN=/lib/OpenOrbisSDK
-              export OOSDK=/lib/OpenOrbisSDK
-              export PATH=$PATH:/usr/local/bin
+          set -e
+          mkdir -p fake_sdk/bin/linux fake_sdk/extra
+          rm -rf /tmp/cf
+          if git clone --depth 1 https://github.com/OpenOrbis/create-fself.git /tmp/cf; then
+            cd /tmp/cf
+            go mod download || true
+            go build -o create-fself . || go build -o create-fself ./cmd/... || go build -o create-fself ./src/... || true
+            if [ ! -x create-fself ]; then
+              MAINDIR=$(dirname "$(grep -rl 'package main' --include='*.go' . | head -n1)")
+              go build -o create-fself "$MAINDIR"
+            fi
+            cp -f create-fself "$GITHUB_WORKSPACE/fake_sdk/bin/linux/create-fself"
+            chmod +x "$GITHUB_WORKSPACE/fake_sdk/bin/linux/create-fself"
+            ls -la "$GITHUB_WORKSPACE/fake_sdk/bin/linux/create-fself"
+          else
+            echo "ERROR: cannot clone OpenOrbis/create-fself"
+            exit 1
+          fi
 
-              echo "=== Searching for tools ==="
-              FSELF=$(find / -name create-fself 2>/dev/null | head -n1)
-              PKGTOOL=$(find / -name PkgTool.Core 2>/dev/null | head -n1)
-              echo "create-fself: $FSELF"
-              echo "PkgTool.Core: $PKGTOOL"
+      - name: Pull Docker image and extract SDK files
+        run: |
+          set -e
+          docker pull openorbisofficial/toolchain:latest
+          docker run --rm --user root -v "$PWD":/workspace openorbisofficial/toolchain:latest bash -c '
+            set -e
+            if [ -d /lib/OpenOrbisSDK/bin/linux ]; then
+              cp -a /lib/OpenOrbisSDK/bin/linux/. /workspace/fake_sdk/bin/linux/ || true
+            fi
+            for f in PkgTool.Core libc.prx libSceFios2.prx right.sprx; do
+              p=$(find /lib /opt /usr -name "$f" 2>/dev/null | head -n1 || true)
+              echo "$f -> $p"
+              if [ -n "$p" ]; then
+                if [ "$f" = "PkgTool.Core" ]; then
+                  cp -a "$p" /workspace/fake_sdk/bin/linux/
+                else
+                  cp -a "$p" /workspace/fake_sdk/extra/
+                fi
+              fi
+            done
+          '
+          chmod -R +x fake_sdk/bin/linux || true
+          ls -la fake_sdk/bin/linux fake_sdk/extra
 
-              # Делаем симлинки в ожидаемые пути
-              mkdir -p /lib/OpenOrbisSDK/bin/linux
-              [ -n "$FSELF" ] && ln -sf "$FSELF" /lib/OpenOrbisSDK/bin/linux/create-fself
-              [ -n "$PKGTOOL" ] && ln -sf "$PKGTOOL" /lib/OpenOrbisSDK/bin/linux/PkgTool.Core
+      - name: Prepare missing icon/template placeholders
+        run: |
+          set -e
+          mkdir -p sce_sys
+          if [ ! -f sce_sys/icon0.png ]; then
+            python3 -c "
+import struct, zlib
+w,h=512,512
+def chunk(t,d):
+    return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+raw=b''.join(b'\x00'+bytes((0,255,102))*w for _ in range(h))
+open('sce_sys/icon0.png','wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw,9))+chunk(b'IEND',b''))
+"
+          fi
+          if [ ! -f sce_sys/template.xml ]; then
+            cat > sce_sys/template.xml <<'EOF'
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<psproject fmt="gp4" version="1000">
+  <volume>
+    <volume_type>pkg_ps4_app</volume_type>
+    <volume_ts>2026-12-23 00:00:00</volume_ts>
+    <package content_id="IV0000-APFS00001_00-APFSHEN000000000"
+             passcode="00000000000000000000000000000000" storage_type="digital50" app_type="full"/>
+    <chunk_info chunk_count="1" scenario_count="1">
+      <chunks><chunk id="0" layer_no="0" label="Chunk #0"/></chunks>
+      <scenarios default_id="0">
+        <scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario>
+      </scenarios>
+    </chunk_info>
+  </volume>
+  <files img_no="0">
+    <file targ_path="eboot.bin" orig_path="eboot.bin"/>
+    <file targ_path="sce_sys/param.sfo" orig_path="sce_sys/param.sfo"/>
+    <file targ_path="sce_sys/icon0.png" orig_path="sce_sys/icon0.png"/>
+    <file targ_path="sce_sys/pic1.png" orig_path="sce_sys/pic1.png"/>
+    <file targ_path="sce_sys/about/right.sprx" orig_path="sce_sys/about/right.sprx"/>
+    <file targ_path="sce_module/libc.prx" orig_path="sce_module/libc.prx"/>
+    <file targ_path="sce_module/libSceFios2.prx" orig_path="sce_module/libSceFios2.prx"/>
+  </files>
+  <rootdir>
+    <dir targ_name="sce_sys"><dir targ_name="about"/></dir>
+    <dir targ_name="sce_module"/>
+  </rootdir>
+</psproject>
+EOF
+          fi
 
-              echo "=== Building ==="
-              make
-              chmod +x build_pkg.sh
-              ./build_pkg.sh
-            '
+      - name: Compile eboot.bin in Docker
+        run: |
+          set -e
+          docker run --rm --user root -w /workspace -v "$PWD":/workspace openorbisofficial/toolchain:latest bash -c '
+            set -e
+            mkdir -p /lib/OpenOrbisSDK/bin/linux
+            cp -f /workspace/fake_sdk/bin/linux/create-fself /lib/OpenOrbisSDK/bin/linux/create-fself
+            chmod +x /lib/OpenOrbisSDK/bin/linux/create-fself
+            make
+          '
+          ls -la eboot.bin
+
+      - name: Package pkg on host
+        env:
+          DOTNET_ROLL_FORWARD: Major
+          DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
+        run: |
+          set -e
+          mkdir -p /tmp/fakebin
+          printf '#!/bin/sh\nexit 0\n' > /tmp/fakebin/make
+          chmod +x /tmp/fakebin/make
+          export PATH="/tmp/fakebin:$PATH"
+          export OO_PS4_TOOLCHAIN="$PWD/fake_sdk"
+          export OOSDK="$PWD/fake_sdk"
+          chmod +x build_pkg.sh
+          ./build_pkg.sh
+          ls -la pkg
 
       - name: Upload pkg
         uses: actions/upload-artifact@v4
