@@ -11,38 +11,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Go (for create-fself)
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.22'
-
-      - name: Setup .NET 8 (for PkgTool.Core)
+      - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Build create-fself from source
+      - name: Prepare SDK extras & create-fself
         run: |
           set -e
           mkdir -p fake_sdk/bin/linux fake_sdk/extra
-          rm -rf /tmp/cf
-          if git clone --depth 1 https://github.com/OpenOrbis/create-fself.git /tmp/cf; then
-            cd /tmp/cf
-            go mod download || true
-            go build -o create-fself . || go build -o create-fself ./cmd/... || go build -o create-fself ./src/... || true
-            if [ ! -x create-fself ]; then
-              MAINDIR=$(dirname "$(grep -rl 'package main' --include='*.go' . | head -n1)")
-              go build -o create-fself "$MAINDIR"
-            fi
-            cp -f create-fself "$GITHUB_WORKSPACE/fake_sdk/bin/linux/create-fself"
-            chmod +x "$GITHUB_WORKSPACE/fake_sdk/bin/linux/create-fself"
-            ls -la "$GITHUB_WORKSPACE/fake_sdk/bin/linux/create-fself"
+          git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git oo_repo
+          echo "=== Searching create-fself in repo ==="
+          find oo_repo -iname '*fself*' -ls || true
+          FSELF=$(find oo_repo -type f -name 'create-fself' | head -n1 || true)
+          if [ -n "$FSELF" ]; then
+            cp -f "$FSELF" fake_sdk/bin/linux/create-fself
           else
-            echo "ERROR: cannot clone OpenOrbis/create-fself"
-            exit 1
+            echo "Binary not found, trying to build from source..."
+            CF_DIR=$(find oo_repo -type d -iname '*fself*' | head -n1 || true)
+            if [ -n "$CF_DIR" ]; then
+              cd "$CF_DIR"
+              (make || gcc *.c -o create-fself || g++ *.cpp -o create-fself) || true
+              cp -f create-fself "$GITHUB_WORKSPACE/fake_sdk/bin/linux/create-fself" || true
+              cd "$GITHUB_WORKSPACE"
+            fi
           fi
+          chmod +x fake_sdk/bin/linux/create-fself || true
+          ls -la fake_sdk/bin/linux || true
 
-      - name: Pull Docker image and extract SDK files
+      - name: Pull Docker & extract PkgTool / prx
         run: |
           set -e
           docker pull openorbisofficial/toolchain:latest
@@ -66,7 +63,7 @@ jobs:
           chmod -R +x fake_sdk/bin/linux || true
           ls -la fake_sdk/bin/linux fake_sdk/extra
 
-      - name: Prepare missing icon/template placeholders
+      - name: Ensure icon/template exist
         run: |
           set -e
           mkdir -p sce_sys
@@ -74,8 +71,7 @@ jobs:
             python3 -c "
 import struct, zlib
 w,h=512,512
-def chunk(t,d):
-    return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+def chunk(t,d): return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
 raw=b''.join(b'\x00'+bytes((0,255,102))*w for _ in range(h))
 open('sce_sys/icon0.png','wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw,9))+chunk(b'IEND',b''))
 "
@@ -91,9 +87,7 @@ open('sce_sys/icon0.png','wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.p
              passcode="00000000000000000000000000000000" storage_type="digital50" app_type="full"/>
     <chunk_info chunk_count="1" scenario_count="1">
       <chunks><chunk id="0" layer_no="0" label="Chunk #0"/></chunks>
-      <scenarios default_id="0">
-        <scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario>
-      </scenarios>
+      <scenarios default_id="0"><scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario></scenarios>
     </chunk_info>
   </volume>
   <files img_no="0">
@@ -119,8 +113,13 @@ EOF
           docker run --rm --user root -w /workspace -v "$PWD":/workspace openorbisofficial/toolchain:latest bash -c '
             set -e
             mkdir -p /lib/OpenOrbisSDK/bin/linux
-            cp -f /workspace/fake_sdk/bin/linux/create-fself /lib/OpenOrbisSDK/bin/linux/create-fself
-            chmod +x /lib/OpenOrbisSDK/bin/linux/create-fself
+            if [ -f /workspace/fake_sdk/bin/linux/create-fself ]; then
+              cp -f /workspace/fake_sdk/bin/linux/create-fself /lib/OpenOrbisSDK/bin/linux/create-fself
+              chmod +x /lib/OpenOrbisSDK/bin/linux/create-fself
+            else
+              echo "ERROR: create-fself missing"
+              exit 1
+            fi
             make
           '
           ls -la eboot.bin
