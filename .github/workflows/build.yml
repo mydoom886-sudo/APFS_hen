@@ -15,10 +15,23 @@ jobs:
         run: |
           docker run --rm --user root -w /workspace -v "$(pwd)":/workspace \
             openorbisofficial/toolchain:latest \
-            bash -c "make && chmod +x build_pkg.sh && ./build_pkg.sh"
+            bash -c '
+              set -e
+              FSELF=$(find / -name create-fself 2>/dev/null | head -n1)
+              echo "create-fself found at: $FSELF"
+              if [ -z "$FSELF" ]; then
+                echo "ERROR: create-fself not found anywhere in image"
+                exit 1
+              fi
+              ln -sf "$FSELF" /lib/OpenOrbisSDK/bin/linux/create-fself || true
+              make
+              chmod +x build_pkg.sh
+              ./build_pkg.sh
+            '
 
       - name: Upload pkg
         uses: actions/upload-artifact@v4
         with:
           name: APFS_HEN-pkg
           path: pkg/*.pkg
+        
