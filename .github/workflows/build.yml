@@ -1,3 +1,4 @@
+
 name: Build APFS_HEN
 
 on:
@@ -11,19 +12,46 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build with OpenOrbis Docker
+      - name: Build APFS_HEN with OpenOrbis
         run: |
           docker run --rm --user root -w /workspace -v "$(pwd)":/workspace \
             openorbisofficial/toolchain:latest \
             bash -c '
               set -e
-              FSELF=$(find / -name create-fself 2>/dev/null | head -n1)
-              echo "create-fself found at: $FSELF"
-              if [ -z "$FSELF" ]; then
-                echo "ERROR: create-fself not found anywhere in image"
-                exit 1
+              export OO_PS4_TOOLCHAIN=/lib/OpenOrbisSDK
+              export OOSDK=/lib/OpenOrbisSDK
+              export DOTNET_ROOT=/usr/share/dotnet
+              export PATH=$PATH:/usr/share/dotnet:/usr/local/bin
+              export DOTNET_ROLL_FORWARD=Major
+              export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+
+              # 1. Ставим git/wget/python3, если чего-то нет в образе
+              if ! command -v git >/dev/null || ! command -v wget >/dev/null || ! command -v python3 >/dev/null; then
+                apt-get update && apt-get install -y git wget python3 ca-certificates
               fi
-              ln -sf "$FSELF" /lib/OpenOrbisSDK/bin/linux/create-fself || true
+
+              # 2. Копируем create-fself и PkgTool.Core из официального репо OpenOrbis
+              mkdir -p /lib/OpenOrbisSDK/bin/linux
+              git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git /tmp/oo
+              cp -f /tmp/oo/bin/linux/* /lib/OpenOrbisSDK/bin/linux/ || true
+              chmod +x /lib/OpenOrbisSDK/bin/linux/create-fself 2>/dev/null || true
+              chmod +x /lib/OpenOrbisSDK/bin/linux/PkgTool.Core 2>/dev/null || true
+
+              # 3. Ставим .NET 8 runtime, если dotnet нет (нужен для PkgTool.Core)
+              if ! command -v dotnet >/dev/null 2>&1; then
+                wget -q https://dot.net/v1/dotnet-install.sh -O /tmp/dotnet-install.sh
+                chmod +x /tmp/dotnet-install.sh
+                /tmp/dotnet-install.sh --channel 8.0 --install-dir /usr/share/dotnet
+                ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
+              fi
+
+              # 4. Если template.xml лежит в корне, а не в sce_sys — копируем
+              [ -f sce_sys/template.xml ] || cp template.xml sce_sys/template.xml 2>/dev/null || true
+
+              echo "=== CHECK FILES ==="
+              ls -la sce_sys
+
+              # 5. Сборка
               make
               chmod +x build_pkg.sh
               ./build_pkg.sh
@@ -34,4 +62,3 @@ jobs:
         with:
           name: APFS_HEN-pkg
           path: pkg/*.pkg
-        
