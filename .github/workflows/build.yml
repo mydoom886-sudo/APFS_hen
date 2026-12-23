@@ -11,17 +11,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run OpenOrbis toolchain
-        uses: OpenOrbis/toolchain-action@main
-        with:
-          version: latest
-          command: |
-            make
-            chmod +x build_pkg.sh
-            ./build_pkg.sh
+      - name: Build with OpenOrbis Docker
+        run: |
+          docker run --rm -w /workspace -v "$(pwd)":/workspace \
+            openorbisofficial/toolchain:latest \
+            bash -c "make && chmod +x build_pkg.sh && ./build_pkg.sh"
 
       - name: Upload pkg
         uses: actions/upload-artifact@v4
         with:
           name: APFS_HEN-pkg
           path: pkg/*.pkg
+          
