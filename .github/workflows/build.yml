@@ -7,14 +7,22 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install deps
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-* || true
           sudo apt-get update
-          sudo apt-get install -y build-essential clang lld python3 wget dotnet-sdk-8.0
+          sudo apt-get install -y build-essential clang lld python3 wget
+
+      - name: Install .NET 8
+        run: |
+          wget https://dot.net/v1/dotnet-install.sh -O dotnet-install.sh
+          chmod +x dotnet-install.sh
+          ./dotnet-install.sh --channel 8.0
+          echo "$HOME/.dotnet" >> $GITHUB_PATH
 
       - name: Install OpenOrbis toolchain
         run: |
@@ -37,3 +45,4 @@ jobs:
         with:
           name: APFS_HEN-pkg
           path: pkg/*.pkg
+          
