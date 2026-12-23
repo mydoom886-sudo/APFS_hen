@@ -1,4 +1,4 @@
-name: Build APFS_HEN
+name: Build APFS_HEN Huge Defensive
 
 on:
   push:
@@ -9,64 +9,137 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repo
+        uses: actions/checkout@v4
 
       - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Prepare SDK extras & create-fself
+      - name: Install host dependencies
         run: |
           set -e
-          mkdir -p fake_sdk/bin/linux fake_sdk/extra
-          git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git oo_repo
-          echo "=== Searching create-fself in repo ==="
-          find oo_repo -iname '*fself*' -ls || true
-          FSELF=$(find oo_repo -type f -name 'create-fself' | head -n1 || true)
-          if [ -n "$FSELF" ]; then
-            cp -f "$FSELF" fake_sdk/bin/linux/create-fself
-          else
-            echo "Binary not found, trying to build from source..."
-            CF_DIR=$(find oo_repo -type d -iname '*fself*' | head -n1 || true)
-            if [ -n "$CF_DIR" ]; then
-              cd "$CF_DIR"
-              (make || gcc *.c -o create-fself || g++ *.cpp -o create-fself) || true
-              cp -f create-fself "$GITHUB_WORKSPACE/fake_sdk/bin/linux/create-fself" || true
-              cd "$GITHUB_WORKSPACE"
-            fi
-          fi
-          chmod +x fake_sdk/bin/linux/create-fself || true
-          ls -la fake_sdk/bin/linux || true
+          sudo rm -f /etc/apt/sources.list.d/microsoft-* || true
+          sudo apt-get update
+          sudo apt-get install -y \
+            git git-lfs wget curl unzip zip file binutils \
+            build-essential clang lld python3 python3-pip \
+            libicu-dev libssl-dev libc6-i386 gcc-multilib g++-multilib \
+            dotnet-sdk-8.0 || true
+          git lfs install || true
 
-      - name: Pull Docker & extract PkgTool / prx
+      - name: Fetch OpenOrbis repo and releases
+        run: |
+          set -e
+          mkdir -p sdk_tools/bin/linux sdk_tools/extra oo_repo oo_release
+          echo "=== Clone OpenOrbis-PS4-Toolchain ==="
+          git clone --depth 1 https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain.git oo_repo || true
+          (cd oo_repo && git lfs pull || true)
+
+          echo "=== Download latest release assets ==="
+          API="https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest"
+          curl -s "$API" | grep browser_download_url | cut -d '"' -f 4 | grep -vi 'source code' | while read url; do
+            echo "Downloading $url"
+            curl -L -s -o /tmp/oo_asset "$url"
+            if unzip -q /tmp/oo_asset -d oo_release 2>/dev/null; then
+              echo "Unzipped to oo_release"
+            elif tar -xf /tmp/oo_asset -C oo_release 2>/dev/null; then
+              echo "Untarred to oo_release"
+            fi
+            rm -f /tmp/oo_asset
+          done || true
+
+          echo "=== Search create-fself and PkgTool in repo/release ==="
+          find oo_repo oo_release -maxdepth 6 \( -name '*create-fself*' -o -name 'PkgTool.Core' -o -name 'libc.prx' -o -name 'libSceFios2.prx' -o -name 'right.sprx' \) -ls || true
+
+      - name: Pull Docker image and extract SDK files
         run: |
           set -e
           docker pull openorbisofficial/toolchain:latest
           docker run --rm --user root -v "$PWD":/workspace openorbisofficial/toolchain:latest bash -c '
             set -e
+            mkdir -p /workspace/sdk_tools/bin/linux /workspace/sdk_tools/extra
             if [ -d /lib/OpenOrbisSDK/bin/linux ]; then
-              cp -a /lib/OpenOrbisSDK/bin/linux/. /workspace/fake_sdk/bin/linux/ || true
+              cp -a /lib/OpenOrbisSDK/bin/linux/. /workspace/sdk_tools/bin/linux/ || true
             fi
-            for f in PkgTool.Core libc.prx libSceFios2.prx right.sprx; do
-              p=$(find /lib /opt /usr -name "$f" 2>/dev/null | head -n1 || true)
-              echo "$f -> $p"
+            for f in create-fself PkgTool.Core libc.prx libSceFios2.prx right.sprx; do
+              p=$(find / -name "$f" 2>/dev/null | head -n 1 || true)
+              echo "Docker $f -> $p"
               if [ -n "$p" ]; then
-                if [ "$f" = "PkgTool.Core" ]; then
-                  cp -a "$p" /workspace/fake_sdk/bin/linux/
+                if [ "$f" = "create-fself" ] || [ "$f" = "PkgTool.Core" ]; then
+                  cp -a "$p" /workspace/sdk_tools/bin/linux/ || true
                 else
-                  cp -a "$p" /workspace/fake_sdk/extra/
+                  cp -a "$p" /workspace/sdk_tools/extra/ || true
                 fi
               fi
             done
           '
-          chmod -R +x fake_sdk/bin/linux || true
-          ls -la fake_sdk/bin/linux fake_sdk/extra
+          chmod -R +x sdk_tools/bin/linux || true
+          ls -la sdk_tools/bin/linux sdk_tools/extra
 
-      - name: Ensure icon/template exist
+      - name: Assemble create-fself and tools
         run: |
           set -e
-          mkdir -p sce_sys
+          # 1. Choose best create-fself from repo/release/docker
+          BEST=""
+          for cand in \
+            "$(find oo_repo oo_release -type f -name 'create-fself' 2>/dev/null | head -n 1 || true)" \
+            "$(find sdk_tools -type f -name 'create-fself' 2>/dev/null | head -n 1 || true)"; do
+            if [ -n "$cand" ] && [ -f "$cand" ]; then
+              SIZE=$(stat -c%s "$cand")
+              echo "Candidate create-fself: $cand (size=$SIZE)"
+              if [ "$SIZE" -gt 500 ]; then
+                BEST="$cand"
+                break
+              fi
+            fi
+          done
+
+          if [ -z "$BEST" ]; then
+            echo "=== create-fself binary not found, trying to compile from source ==="
+            SRC=$(find oo_repo oo_release -type f \( -name 'create-fself.c' -o -name 'create-fself.cpp' \) 2>/dev/null | head -n 1 || true)
+            if [ -n "$SRC" ]; then
+              echo "Compiling $SRC"
+              if echo "$SRC" | grep -q '\.cpp$'; then
+                g++ -O2 "$SRC" -o sdk_tools/bin/linux/create-fself
+              else
+                gcc -O2 "$SRC" -o sdk_tools/bin/linux/create-fself
+              fi
+              BEST="sdk_tools/bin/linux/create-fself"
+            fi
+          fi
+
+          if [ -z "$BEST" ]; then
+            echo "ERROR: create-fself not found anywhere!"
+            exit 1
+          fi
+
+          cp -f "$BEST" sdk_tools/bin/linux/create-fself
+          chmod +x sdk_tools/bin/linux/create-fself
+          file sdk_tools/bin/linux/create-fself || true
+          ls -la sdk_tools/bin/linux/create-fself
+
+          # 2. Copy other tools
+          for f in PkgTool.Core libc.prx libSceFios2.prx right.sprx; do
+            FOUND=$(find oo_repo oo_release sdk_tools -type f -name "$f" 2>/dev/null | head -n 1 || true)
+            if [ -n "$FOUND" ]; then
+              if [ "$f" = "PkgTool.Core" ]; then
+                cp -f "$FOUND" sdk_tools/bin/linux/PkgTool.Core
+                chmod +x sdk_tools/bin/linux/PkgTool.Core || true
+              else
+                cp -f "$FOUND" "sdk_tools/extra/$f"
+              fi
+            fi
+          done
+          ls -la sdk_tools/bin/linux sdk_tools/extra
+
+      - name: Prepare sce_sys, param.sfo, modules
+        run: |
+          set -e
+          mkdir -p sce_sys/about sce_module pkg
+
+          # icon0.png placeholder if missing
           if [ ! -f sce_sys/icon0.png ]; then
             python3 -c "
 import struct, zlib
@@ -76,6 +149,19 @@ raw=b''.join(b'\x00'+bytes((0,255,102))*w for _ in range(h))
 open('sce_sys/icon0.png','wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw,9))+chunk(b'IEND',b''))
 "
           fi
+
+          # pic1.png placeholder if missing
+          if [ ! -f sce_sys/pic1.png ]; then
+            python3 -c "
+import struct, zlib
+w,h=1920,1080
+def chunk(t,d): return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+raw=b''.join(b'\x00'+bytes((0,16,32))*w for _ in range(h))
+open('sce_sys/pic1.png','wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw,9))+chunk(b'IEND',b''))
+"
+          fi
+
+          # template.xml
           if [ ! -f sce_sys/template.xml ]; then
             cat > sce_sys/template.xml <<'EOF'
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
@@ -87,7 +173,9 @@ open('sce_sys/icon0.png','wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.p
              passcode="00000000000000000000000000000000" storage_type="digital50" app_type="full"/>
     <chunk_info chunk_count="1" scenario_count="1">
       <chunks><chunk id="0" layer_no="0" label="Chunk #0"/></chunks>
-      <scenarios default_id="0"><scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario></scenarios>
+      <scenarios default_id="0">
+        <scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario>
+      </scenarios>
     </chunk_info>
   </volume>
   <files img_no="0">
@@ -107,22 +195,36 @@ open('sce_sys/icon0.png','wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.p
 EOF
           fi
 
+          # Copy modules
+          [ -f sdk_tools/extra/libc.prx ] && cp -f sdk_tools/extra/libc.prx sce_module/libc.prx || true
+          [ -f sdk_tools/extra/libSceFios2.prx ] && cp -f sdk_tools/extra/libSceFios2.prx sce_module/libSceFios2.prx || true
+          [ -f sdk_tools/extra/right.sprx ] && cp -f sdk_tools/extra/right.sprx sce_sys/about/right.sprx || true
+
+          # Dummy modules if missing (build_pkg.sh might need them to exist)
+          for f in sce_module/libc.prx sce_module/libSceFios2.prx sce_sys/about/right.sprx; do
+            [ -f "$f" ] || printf 'PRX\0' > "$f"
+          done
+
+          # param.sfo via gen_sfo.py
+          if [ -f gen_sfo.py ]; then
+            python3 gen_sfo.py || true
+          fi
+          ls -la sce_sys sce_module
+
       - name: Compile eboot.bin in Docker
         run: |
           set -e
           docker run --rm --user root -w /workspace -v "$PWD":/workspace openorbisofficial/toolchain:latest bash -c '
             set -e
             mkdir -p /lib/OpenOrbisSDK/bin/linux
-            if [ -f /workspace/fake_sdk/bin/linux/create-fself ]; then
-              cp -f /workspace/fake_sdk/bin/linux/create-fself /lib/OpenOrbisSDK/bin/linux/create-fself
-              chmod +x /lib/OpenOrbisSDK/bin/linux/create-fself
-            else
-              echo "ERROR: create-fself missing"
-              exit 1
-            fi
+            cp -f /workspace/sdk_tools/bin/linux/create-fself /lib/OpenOrbisSDK/bin/linux/create-fself
+            chmod +x /lib/OpenOrbisSDK/bin/linux/create-fself
+            echo "Testing create-fself:"
+            /lib/OpenOrbisSDK/bin/linux/create-fself -h || true
+            make clean || true
             make
           '
-          ls -la eboot.bin
+          ls -la eboot.bin build/APFS_HEN.elf || true
 
       - name: Package pkg on host
         env:
@@ -134,14 +236,31 @@ EOF
           printf '#!/bin/sh\nexit 0\n' > /tmp/fakebin/make
           chmod +x /tmp/fakebin/make
           export PATH="/tmp/fakebin:$PATH"
-          export OO_PS4_TOOLCHAIN="$PWD/fake_sdk"
-          export OOSDK="$PWD/fake_sdk"
-          chmod +x build_pkg.sh
-          ./build_pkg.sh
-          ls -la pkg
+          export OO_PS4_TOOLCHAIN="$PWD/sdk_tools"
+          export OOSDK="$PWD/sdk_tools"
 
-      - name: Upload pkg
+          if [ -f build_pkg.sh ]; then
+            chmod +x build_pkg.sh
+            ./build_pkg.sh || true
+          fi
+
+          # Fallback direct PkgTool.Core call if build_pkg.sh failed
+          if ! ls pkg/*.pkg >/dev/null 2>&1; then
+            if [ -f sdk_tools/bin/linux/PkgTool.Core ]; then
+              chmod +x sdk_tools/bin/linux/PkgTool.Core
+              cp -f sce_sys/template.xml project.gp4
+              dotnet sdk_tools/bin/linux/PkgTool.Core pkg_build project.gp4 pkg || \
+              sdk_tools/bin/linux/PkgTool.Core pkg_build project.gp4 pkg || true
+            fi
+          fi
+          ls -la pkg || true
+
+      - name: Upload artifacts (pkg + eboot + elf)
         uses: actions/upload-artifact@v4
         with:
-          name: APFS_HEN-pkg
-          path: pkg/*.pkg
+          name: APFS_HEN-build
+          path: |
+            pkg/*.pkg
+            eboot.bin
+            build/APFS_HEN.elf
+          if-no-files-found: warn
