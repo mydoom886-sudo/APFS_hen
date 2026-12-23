@@ -13,7 +13,7 @@ jobs:
 
       - name: Build with OpenOrbis Docker
         run: |
-          docker run --rm -w /workspace -v "$(pwd)":/workspace \
+          docker run --rm --user root -w /workspace -v "$(pwd)":/workspace \
             openorbisofficial/toolchain:latest \
             bash -c "make && chmod +x build_pkg.sh && ./build_pkg.sh"
 
@@ -22,4 +22,3 @@ jobs:
         with:
           name: APFS_HEN-pkg
           path: pkg/*.pkg
-          
