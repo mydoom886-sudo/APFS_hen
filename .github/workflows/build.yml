@@ -119,6 +119,32 @@ jobs:
           fi
           ls -l sce_module sce_sys/about
 
+      - name: Ensure icon0.png and pic1.png exist
+        run: |
+          set -euo pipefail
+          mkdir -p sce_sys
+          if [ ! -f sce_sys/icon0.png ]; then
+            python3 -c "
+import struct, zlib
+w,h=512,512
+def chunk(t,d): return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+raw=b''.join(b'\x00'+bytes((0,255,102))*w for _ in range(h))
+open('sce_sys/icon0.png','wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw,9))+chunk(b'IEND',b''))
+"
+            echo "Created placeholder sce_sys/icon0.png"
+          fi
+          if [ ! -f sce_sys/pic1.png ]; then
+            python3 -c "
+import struct, zlib
+w,h=1920,1080
+def chunk(t,d): return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+raw=b''.join(b'\x00'+bytes((0,16,32))*w for _ in range(h))
+open('sce_sys/pic1.png','wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw,9))+chunk(b'IEND',b''))
+"
+            echo "Created placeholder sce_sys/pic1.png"
+          fi
+          ls -l sce_sys
+
       - name: Compile eboot.bin in Docker
         run: |
           set -euo pipefail
